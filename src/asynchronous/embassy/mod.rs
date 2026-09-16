@@ -859,9 +859,12 @@ impl<'a, M: RawMutex, B: I2c> InterruptController for Tps6699x<'a, M, B> {
 
 #[cfg(test)]
 mod test {
+    use core::future::pending;
+
     use embassy_sync::blocking_mutex::raw::NoopRawMutex;
     use embassy_time::Duration;
-    use embedded_hal::i2c::ErrorKind;
+    use embedded_hal::i2c::{ErrorKind, ErrorType as I2cErrorType, Operation};
+    use embedded_hal_async::i2c::I2c as AsyncI2c;
     use embedded_hal_mock::eh1::i2c::Mock;
 
     use super::*;
@@ -869,6 +872,60 @@ mod test {
     use crate::asynchronous::embassy::controller::Controller;
     use crate::registers::REG_DATA1_LEN;
     use crate::test::{PORT0_ADDR0, create_register_read, create_register_write};
+
+    struct StalledCommandBus {
+        stale_output: [u8; 4],
+        command_write_started: bool,
+        command_write_completed: bool,
+    }
+
+    impl I2cErrorType for StalledCommandBus {
+        type Error = ErrorKind;
+    }
+
+    impl AsyncI2c for StalledCommandBus {
+        async fn read(&mut self, _address: u8, _read: &mut [u8]) -> Result<(), Self::Error> {
+            Err(ErrorKind::Other)
+        }
+
+        async fn write(&mut self, _address: u8, write: &[u8]) -> Result<(), Self::Error> {
+            if write.first() != Some(&0x08) {
+                return Err(ErrorKind::Other);
+            }
+
+            self.command_write_started = true;
+            pending().await
+        }
+
+        async fn write_read(&mut self, _address: u8, write: &[u8], read: &mut [u8]) -> Result<(), Self::Error> {
+            let (length, data) = read.split_first_mut().ok_or(ErrorKind::Other)?;
+            match write {
+                [0x08] if data.len() == size_of::<u32>() => {
+                    *length = data.len() as u8;
+                    data.copy_from_slice(&(Command::Success as u32).to_le_bytes());
+                    Ok(())
+                }
+                [registers::REG_DATA1] if data.len() == REG_DATA1_LEN => {
+                    *length = data.len() as u8;
+                    data.fill(0);
+                    data[0] = ReturnValue::Success as u8;
+                    data[1..=self.stale_output.len()].copy_from_slice(&self.stale_output);
+                    Ok(())
+                }
+                _ => Err(ErrorKind::Other),
+            }
+        }
+
+        async fn transaction(&mut self, address: u8, operations: &mut [Operation<'_>]) -> Result<(), Self::Error> {
+            for operation in operations {
+                match operation {
+                    Operation::Read(read) => self.read(address, read).await?,
+                    Operation::Write(write) => self.write(address, write).await?,
+                }
+            }
+            Ok(())
+        }
+    }
 
     fn command_result_data(return_value: u8, output: &[u8]) -> [u8; REG_DATA1_LEN] {
         let mut data = [0; REG_DATA1_LEN];
@@ -879,6 +936,29 @@ mod test {
             output_data.copy_from_slice(output);
         }
         data
+    }
+
+    #[tokio::test]
+    async fn test_command_timeout_during_submission_can_return_stale_result() {
+        let stale_output = [0xde, 0xad, 0xbe, 0xef];
+        let bus = StalledCommandBus {
+            stale_output,
+            command_write_started: false,
+            command_write_completed: false,
+        };
+        let mut controller: Controller<NoopRawMutex, _> =
+            Controller::new_tps66993(bus, Default::default(), PORT0_ADDR0).unwrap();
+        let (mut pd, _interrupt, _receiver) = controller.make_parts();
+        let mut output = [0; 4];
+
+        let result = pd
+            .execute_command_with_timeout(Duration::from_millis(1), PORT0, Command::Tfuq, None, Some(&mut output))
+            .await;
+
+        assert!(pd.lock_inner().await.bus.command_write_started);
+        assert!(!pd.lock_inner().await.bus.command_write_completed);
+        assert_eq!(result, Ok(ReturnValue::Success));
+        assert_eq!(output, stale_output);
     }
 
     #[tokio::test]
